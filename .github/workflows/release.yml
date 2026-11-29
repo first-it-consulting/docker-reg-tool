@@ -1,0 +1,98 @@
+name: Release
+
+# Pushing a tag like "v0.1.0" builds the container image and publishes it to GHCR
+# as ghcr.io/first-it-consulting/docker-reg-tool:<version> and :latest.
+#
+# Auth uses the run's built-in GITHUB_TOKEN, not a stored PAT: it expires when the
+# run ends and packages:write below is all it can do, so there is no standing
+# credential to rotate or leak.
+#
+# One prerequisite that cannot be done from the API or this workflow: the first
+# push CREATES the ghcr.io package (it does not have to exist beforehand), but
+# GitHub creates it PRIVATE, so anonymous pulls get 401. This is a public repo and
+# the image is meant to be pulled without a login, so after the first successful
+# run set it public once at
+#   https://github.com/orgs/first-it-consulting/packages -> docker-reg-tool ->
+#   Package settings -> Change visibility
+# and confirm with an unauthenticated request:
+#   curl -o /dev/null -w '%{http_code}\n' \
+#     https://ghcr.io/v2/first-it-consulting/docker-reg-tool/tags/list
+# (401 = still private, 200 = public).
+#
+# Single-arch (linux/amd64) on purpose: that is what the cluster nodes run, and a
+# multi-arch manifest needs buildx/QEMU setup that this tool does not need yet. If
+# an arm64 consumer appears, add a platforms list here rather than a second job.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)publish, e.g. v0.1.0"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # A tag checkout is detached; fetch tags so the version below resolves
+          # from the tag that triggered the run.
+          fetch-depth: 0
+
+      - name: Resolve the version
+        id: ver
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          # Key off the ref prefix, not off empty base/head refs: a
+          # workflow_dispatch run also has empty GITHUB_BASE_REF and
+          # GITHUB_HEAD_REF, so that test would mistake the branch name for a
+          # version and publish an image tagged with the branch.
+          case "${GITHUB_REF:-}" in
+            refs/tags/*)
+              version="${GITHUB_REF_NAME}"
+              ;;
+            *)
+              version="${INPUT_TAG:?workflow_dispatch needs a tag}"
+              git checkout -q "refs/tags/${version}"
+              ;;
+          esac
+          # The image tag drops the leading "v" so the container tag matches the
+          # version the Python package itself carries.
+          echo "version=${version#v}" >> "$GITHUB_OUTPUT"
+          echo "Publishing docker-reg-tool:${version#v} (from ${version})"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ghcr.io/first-it-consulting/docker-reg-tool:${{ steps.ver.outputs.version }}
+            ghcr.io/first-it-consulting/docker-reg-tool:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.ver.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
